@@ -206,10 +206,20 @@ describe("loadConfig with plugin options", () => {
 })
 
 describe("configurePluginOptions", () => {
-    beforeEach(() => {
+    let dir: string
+    let previousXdg: string | undefined
+
+    beforeEach(async () => {
+        previousXdg = process.env.XDG_CONFIG_HOME
+        dir = await mkdtemp(join(tmpdir(), "slim-options-isolated-"))
+        await mkdir(join(dir, "opencode"), { recursive: true })
+        process.env.XDG_CONFIG_HOME = dir
         resetPluginOptions()
     })
-    afterEach(() => {
+    afterEach(async () => {
+        if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME
+        else process.env.XDG_CONFIG_HOME = previousXdg
+        await rm(dir, { recursive: true, force: true })
         resetPluginOptions()
     })
 
