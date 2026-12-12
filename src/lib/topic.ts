@@ -1,14 +1,14 @@
 /**
- * Task-topic switch detection through the shared embedding + rerank gates.
+ * Task-topic switch detection.
  *
- * A new user message is treated as a new task only when BOTH gates agree:
- * cosine similarity below 0.45 and rerank relevance below 0.2. The published
- * calibration for these models puts paraphrases at 0.58-0.77 cosine / 0.44
- * rerank and no-match at 0.26 / 0.0002, so one weak signal alone is not enough
- * to discard the previous task's context.
+ * When EVREN_LLM_API_KEY is set, a new user message is treated as a new task
+ * only when BOTH remote gates agree: cosine similarity below 0.45 and rerank
+ * relevance below 0.2. Those thresholds follow the published calibration for
+ * these models: paraphrases land at 0.58-0.77 cosine / 0.44 rerank, no-match at
+ * 0.26 / 0.0002.
  *
- * The API key is read from EVREN_LLM_API_KEY. No credential is stored here;
- * without a key the gate is skipped, so no spurious compaction happens.
+ * Without a key, or when the gateway is unreachable, a local word-overlap
+ * fallback decides. No credential is stored here and no dependency is added.
  */
 
 const EMBEDDINGS_URL = "https://evren-llmapi.ssyz.org.tr/v1/embeddings"
@@ -17,6 +17,12 @@ const EMBEDDING_MODEL = "qwen/qwen3-embedding-8b"
 const RERANK_MODEL = "qwen/qwen3-vl-reranker-8b"
 const COSINE_CEILING = 0.45
 const RERANK_CEILING = 0.2
+const WORD_OVERLAP_CEILING = 0.2
+
+const STOPWORDS = new Set([
+    "a", "an", "and", "the", "of", "to", "in", "on", "for",
+    "bir", "bu", "şu", "ve", "için", "ile", "lütfen", "please", "also", "check",
+])
 
 function cosine(a: number[], b: number[]): number {
     const length = Math.min(a.length, b.length)
@@ -42,9 +48,28 @@ function vectorsFrom(payload: unknown): number[][] {
     )
 }
 
+/** Dependency-free fallback for a missing or failing gateway. */
+export function isUnrelatedTopicLocally(previous: string, next: string): boolean {
+    const tokenize = (text: string): Set<string> =>
+        new Set(
+            text
+                .toLocaleLowerCase("tr")
+                .split(/[^\p{L}\p{N}]+/u)
+                .filter((word) => word.length > 1 && !STOPWORDS.has(word)),
+        )
+    const before = tokenize(previous)
+    const after = tokenize(next)
+    if (before.size < 2 || after.size < 2) return false
+    let shared = 0
+    for (const word of before) if (after.has(word)) shared++
+    return shared / Math.min(before.size, after.size) < WORD_OVERLAP_CEILING
+}
+
 export async function isUnrelatedTopic(previous: string, next: string): Promise<boolean> {
+    if (previous === next || previous.length < 8 || next.length < 8) return false
+
     const apiKey = process.env.EVREN_LLM_API_KEY
-    if (!apiKey || previous === next || previous.length < 8 || next.length < 8) return false
+    if (!apiKey) return isUnrelatedTopicLocally(previous, next)
 
     const headers = {
         Authorization: `Bearer ${apiKey}`,
@@ -63,9 +88,9 @@ export async function isUnrelatedTopic(previous: string, next: string): Promise<
             }),
             signal,
         })
-        if (!embedded.ok) return false
+        if (!embedded.ok) return isUnrelatedTopicLocally(previous, next)
         const [before, after] = vectorsFrom(await embedded.json())
-        if (!before?.length || !after?.length) return false
+        if (!before?.length || !after?.length) return isUnrelatedTopicLocally(previous, next)
         const similarity = cosine(before, after)
         if (!Number.isFinite(similarity) || similarity >= COSINE_CEILING) return false
 
@@ -79,12 +104,13 @@ export async function isUnrelatedTopic(previous: string, next: string): Promise<
             }),
             signal,
         })
-        if (!reranked.ok) return false
+        if (!reranked.ok) return isUnrelatedTopicLocally(previous, next)
         const score = Number(
             (await reranked.json())?.results?.[0]?.relevance_score,
         )
-        return Number.isFinite(score) && score < RERANK_CEILING
+        if (!Number.isFinite(score)) return isUnrelatedTopicLocally(previous, next)
+        return score < RERANK_CEILING
     } catch {
-        return false
+        return isUnrelatedTopicLocally(previous, next)
     }
 }

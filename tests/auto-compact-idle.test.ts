@@ -380,7 +380,7 @@ describe("task-switch auto-compact", () => {
         await runContextHooks(sessionID, [
             userMessage("Fix the failing auth middleware test"),
             { role: "assistant", parts: [{ type: "text", text: "Still debugging" }] },
-            userMessage("Also check the token expiry branch"),
+            userMessage("Also check the auth token expiry branch"),
         ])
 
         host.push({ type: "session.step.started", data: { sessionID } })
@@ -395,5 +395,82 @@ describe("task-switch auto-compact", () => {
 
         await new Promise((resolve) => setTimeout(resolve, 40))
         assert.strictEqual(host.compactCalls.length, 0)
+    })
+
+    it("uses the local fallback when no API key is configured", async () => {
+        const sessionID = newSession()
+        delete process.env.EVREN_LLM_API_KEY
+        await writeConfig()
+        await setup()
+
+        await runContextHooks(sessionID, [userMessage("Fix the failing auth middleware test")])
+        await runContextHooks(sessionID, [
+            userMessage("Fix the failing auth middleware test"),
+            { role: "assistant", parts: [{ type: "text", text: "Still debugging" }] },
+            userMessage("Plan a beach vacation in Japan"),
+        ])
+        host.push({
+            type: "session.step.ended",
+            data: {
+                sessionID,
+                assistantMessageID: "a1",
+                tokens: { input: 5000, output: 200 },
+            },
+        })
+
+        await waitFor(() => host.compactCalls.length === 1)
+        assert.deepStrictEqual(host.compactCalls, [{ sessionID }])
+    })
+
+    it("does not flag a continued topic through the local fallback", async () => {
+        const sessionID = newSession()
+        delete process.env.EVREN_LLM_API_KEY
+        await writeConfig()
+        await setup()
+
+        await runContextHooks(sessionID, [userMessage("Fix the failing auth middleware test")])
+        await runContextHooks(sessionID, [
+            userMessage("Fix the failing auth middleware test"),
+            { role: "assistant", parts: [{ type: "text", text: "Still debugging" }] },
+            userMessage("Also check the auth token expiry branch"),
+        ])
+        host.push({
+            type: "session.step.ended",
+            data: {
+                sessionID,
+                assistantMessageID: "a1",
+                tokens: { input: 5000, output: 200 },
+            },
+        })
+
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        assert.strictEqual(host.compactCalls.length, 0)
+    })
+
+    it("falls back when the gateway request fails", async () => {
+        const sessionID = newSession()
+        await writeConfig()
+        await setup()
+        globalThis.fetch = (async () => {
+            throw new Error("gateway offline")
+        }) as typeof globalThis.fetch
+
+        await runContextHooks(sessionID, [userMessage("Fix the failing auth middleware test")])
+        await runContextHooks(sessionID, [
+            userMessage("Fix the failing auth middleware test"),
+            { role: "assistant", parts: [{ type: "text", text: "Still debugging" }] },
+            userMessage("Plan a beach vacation in Japan"),
+        ])
+        host.push({
+            type: "session.step.ended",
+            data: {
+                sessionID,
+                assistantMessageID: "a1",
+                tokens: { input: 5000, output: 200 },
+            },
+        })
+
+        await waitFor(() => host.compactCalls.length === 1)
+        assert.deepStrictEqual(host.compactCalls, [{ sessionID }])
     })
 })
