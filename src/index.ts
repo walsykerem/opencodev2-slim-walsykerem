@@ -1687,7 +1687,7 @@ export default Plugin.define({
             }
 
             const summary = lines.join("\n")
-            const inputTokens = await countTokens(messages.map((m: any) => m.text ?? "").join("\n"))
+            const inputTokens = estimatePromptTokens(messages)
             const outputTokens = await countTokens(summary)
 
             if (outputTokens > 0 && inputTokens > 0) {
@@ -1738,7 +1738,6 @@ export default Plugin.define({
             // A switch detected mid-request waits at this boundary; never
             // compact while a step still owns the session transcript.
             if (activeSteps.has(sessionID)) return
-            pendingTopicSwitches.delete(sessionID)
 
             const config = getConfig(sessionID)
             if (!config.enabled || !config.compress.enabled) return
@@ -1774,14 +1773,19 @@ export default Plugin.define({
 
             // Persist before calling the host: compaction invalidates our
             // cached state, and a stale write after it would undo this.
+            const previousCompressTime = (state as any).lastAutoCompressTime
             ;(state as any).lastAutoCompressTime = now
             await persistState(state, config)
             try {
                 await compact.call(ctx.session, { sessionID })
+                pendingTopicSwitches.delete(sessionID)
                 if (config.debug) {
                     console.log(`[slim] ${reason} auto-compact scheduled for ${sessionID} (${tokens} tokens)`)
                 }
             } catch (err) {
+                // A failed call must not arm the throttle or drop a queued switch.
+                ;(state as any).lastAutoCompressTime = previousCompressTime
+                await persistState(state, config)
                 if (config.debug) {
                     console.warn("[slim] auto-compact failed:", err)
                 }
@@ -1823,16 +1827,26 @@ export default Plugin.define({
                         recordUsage(sessionUsage, event.data.sessionID, usage)
                     }
                     activeSteps.delete(event.data.sessionID)
-                    if (pendingTopicSwitches.has(event.data.sessionID)) {
+                    // A tool-calls step is followed by another step in the same
+                    // task; only a terminal step is a safe compaction point.
+                    if (pendingTopicSwitches.has(event.data.sessionID) && event.data.finish === "stop") {
                         await scheduleAutoCompact(event.data.sessionID, "topic-switch")
                     }
                 } else if (event.type === "session.idle") {
                     // session.idle fires only after the top-level task drains;
                     // a step.ended alone is not a completion signal.
                     const sessionID = (event as any).data?.sessionID ?? (event as any).properties?.sessionID
-                    if (typeof sessionID !== "string" || sessionID.length === 0) return
-                    activeSteps.delete(sessionID)
-                    await scheduleAutoCompact(sessionID, "task-end")
+                    if (typeof sessionID === "string" && sessionID.length > 0) {
+                        activeSteps.delete(sessionID)
+                        await scheduleAutoCompact(sessionID, "task-end")
+                    }
+                } else if (event.type === "session.deleted") {
+                    const sessionID = (event as any).data?.sessionID
+                    if (typeof sessionID === "string" && sessionID.length > 0) {
+                        activeSteps.delete(sessionID)
+                        pendingTopicSwitches.delete(sessionID)
+                        sessionTopics.delete(sessionID)
+                    }
                 } else if (event.type === "session.compaction.ended") {
                     invalidateAfterCompaction(event.data.sessionID)
                 } else if ((event as { type: string }).type === "session.compacted") {
@@ -1868,6 +1882,9 @@ export default Plugin.define({
             for (const [sessionId, state] of sessionStates.entries()) {
                 const config = getConfig(sessionId)
                 await persistState(state, config)
+                activeSteps.delete(sessionId)
+                pendingTopicSwitches.delete(sessionId)
+                sessionTopics.delete(sessionId)
             }
         }
     },

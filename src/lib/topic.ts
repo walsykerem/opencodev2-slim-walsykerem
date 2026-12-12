@@ -17,6 +17,8 @@ function tokenize(text: string): Set<string> {
     return new Set(
         text
             .toLocaleLowerCase("tr")
+            // Turkish locale maps English "I" to ı; fold it back for matching.
+            .replace(/\u0131/g, "i")
             .split(/[^\p{L}\p{N}]+/u)
             .filter((word) => word.length > 1 && !STOPWORDS.has(word)),
     )

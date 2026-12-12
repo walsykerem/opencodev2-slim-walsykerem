@@ -11,11 +11,12 @@
 
 import { describe, it, beforeEach, afterEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import slimPlugin, { resetPersistence } from "../src/index"
+import { isUnrelatedTopic } from "../src/lib/topic"
 
 const waitFor = async (predicate: () => boolean, timeoutMs = 2000): Promise<void> => {
     const start = Date.now()
@@ -315,6 +316,7 @@ describe("task-switch auto-compact", () => {
             data: {
                 sessionID,
                 assistantMessageID: "a1",
+                finish: "stop",
                 tokens: { input: 5000, output: 200 },
             },
         })
@@ -364,6 +366,7 @@ describe("task-switch auto-compact", () => {
             data: {
                 sessionID,
                 assistantMessageID: "a1",
+                finish: "stop",
                 tokens: { input: 5000, output: 200 },
             },
         })
@@ -394,5 +397,145 @@ describe("task-switch auto-compact", () => {
 
         await new Promise((resolve) => setTimeout(resolve, 40))
         assert.strictEqual(host.compactCalls.length, 0)
+    })
+
+    it("keeps handling events after an idle event without a session id", async () => {
+        const sessionID = newSession()
+        await writeConfig({})
+        await setup()
+        host.push({ type: "session.created", properties: { sessionID } })
+        host.push({ type: "session.idle", data: {} })
+        host.push({
+            type: "session.step.ended",
+            data: {
+                sessionID,
+                assistantMessageID: "a1",
+                tokens: { input: 5000, output: 200 },
+            },
+        })
+        host.push({ type: "session.idle", data: { sessionID } })
+
+        await waitFor(() => host.compactCalls.length === 1)
+    })
+
+    it("retries a topic switch after a failed compact call", async () => {
+        const sessionID = newSession()
+        await writeConfig()
+        await setup()
+
+        let attempts = 0
+        ;(host.ctx.session as any).compact = async (input: any) => {
+            host.compactCalls.push(input)
+            if (++attempts === 1) throw new Error("transient compact failure")
+            return { id: "compaction-2" }
+        }
+
+        await runContextHooks(sessionID, [userMessage("Plan a beach vacation in Japan")])
+        await runContextHooks(sessionID, [
+            userMessage("Plan a beach vacation in Japan"),
+            userMessage("Refactor the billing parser instead"),
+        ])
+        host.push({
+            type: "session.step.ended",
+            data: {
+                sessionID,
+                assistantMessageID: "a1",
+                finish: "stop",
+                tokens: { input: 5000, output: 200 },
+            },
+        })
+        await waitFor(() => host.compactCalls.length === 1)
+
+        host.push({ type: "session.idle", data: { sessionID } })
+        await waitFor(() => host.compactCalls.length === 2)
+    })
+
+    it("does not compact at an intermediate tool-calls step", async () => {
+        const sessionID = newSession()
+        await writeConfig()
+        await setup()
+
+        await runContextHooks(sessionID, [userMessage("Plan a beach vacation in Japan")])
+        await runContextHooks(sessionID, [
+            userMessage("Plan a beach vacation in Japan"),
+            userMessage("Refactor the billing parser instead"),
+        ])
+        host.push({ type: "session.step.started", data: { sessionID, assistantMessageID: "a1" } })
+        host.push({
+            type: "session.step.ended",
+            data: {
+                sessionID,
+                assistantMessageID: "a1",
+                finish: "tool-calls",
+                tokens: { input: 5000, output: 200 },
+            },
+        })
+        host.push({ type: "session.step.started", data: { sessionID, assistantMessageID: "a2" } })
+
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        assert.strictEqual(host.compactCalls.length, 0)
+
+        host.push({
+            type: "session.step.ended",
+            data: {
+                sessionID,
+                assistantMessageID: "a2",
+                finish: "stop",
+                tokens: { input: 5000, output: 200 },
+            },
+        })
+        await waitFor(() => host.compactCalls.length === 1)
+    })
+
+    it("treats Turkish dotless i and English i as the same topic token", async () => {
+        assert.strictEqual(await isUnrelatedTopic("API çöktü", "api bozuldu"), false)
+    })
+
+    it("drops a queued topic switch when the session is deleted", async () => {
+        const sessionID = newSession()
+        await writeConfig()
+        await setup()
+
+        await runContextHooks(sessionID, [userMessage("Plan a beach vacation in Japan")])
+        await runContextHooks(sessionID, [
+            userMessage("Plan a beach vacation in Japan"),
+            userMessage("Refactor the billing parser instead"),
+        ])
+        host.push({ type: "session.deleted", data: { sessionID } })
+        host.push({
+            type: "session.step.ended",
+            data: {
+                sessionID,
+                assistantMessageID: "a1",
+                finish: "stop",
+                tokens: { input: 5000, output: 200 },
+            },
+        })
+
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        assert.strictEqual(host.compactCalls.length, 0)
+    })
+
+    it("records compaction when hook messages use only parts", async () => {
+        const sessionID = newSession()
+        await writeConfig()
+        await setup()
+        host.push({ type: "session.created", properties: { sessionID } })
+
+        for (const hook of host.compactionHooks) {
+            await hook({
+                sessionID,
+                model: { providerID: "p", modelID: "m" },
+                messages: [
+                    {
+                        role: "user",
+                        parts: [{ type: "text", text: "please keep this user message" }],
+                    },
+                ],
+            })
+        }
+
+        const persisted = JSON.parse(await readFile(join(dir, "state", `${sessionID}.json`), "utf-8"))
+        assert.ok(persisted.compressionHistory?.length >= 1)
     })
 })
