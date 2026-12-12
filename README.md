@@ -34,6 +34,7 @@
 - **Tool-Output Pruning** - Replaces old, large tool-result payloads on the outgoing request (opt-in, off by default)
 - **Measured vs Estimated Tokens** - Merges the server's real usage with a full-prompt estimate, and labels which one the panel is showing
 - **Topic Extraction** - Identifies and tracks conversation topics
+- **Task-End Auto-Compact** - Compacts at the end of a task, or at a terminal step when the user switches topic
 - **Smart Recommendations** - Provides actionable suggestions for context optimization
 
 ## Installation
@@ -134,6 +135,15 @@ the synthetic message is sent with an explicit `delivery: "steer"`:
   turn instead of compressing now.
 
 `/panel`, `/status` and `/slim-debug` write nothing to the session.
+
+### Task-End Auto-Compact
+
+When `compress.enabled` is true, a completed top-level task calls the host's
+`session.compact` automatically. A new, unrelated user message can trigger it
+at the terminal step instead, without waiting for the session to go idle. The
+same `permission`, `minContextLimit`, manual mode and five-minute throttle rules
+apply. No separate config key is needed; set `compress.enabled` to `false` to
+turn it off.
 
 ## Configuration
 
