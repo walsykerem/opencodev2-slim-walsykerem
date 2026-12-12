@@ -59,7 +59,12 @@ import type {
 // ─── State Management ───────────────────────────────────────────────────────
 
 const DEFAULT_MODEL_LIMIT = 200000
-const AUTO_COMPACT_THROTTLE_MS = 5 * 60 * 1000
+// A measurement older than this is re-read from the transcript. Without it, a
+// lost event subscription leaves auto-compress comparing an old prompt size to
+// the current one and permanently below the trigger threshold.
+const MEASURED_USAGE_TTL_MS = 30 * 1000
+const measuredUsageIsFresh = (updatedAt: number): boolean =>
+    Math.abs(Date.now() - updatedAt) < MEASURED_USAGE_TTL_MS
 
 const sessionStates = new Map<string, SessionState>()
 const sessionConfigs = new Map<string, SlimConfig>()
@@ -849,7 +854,9 @@ export default Plugin.define({
         // taken before compaction describes a prompt that no longer exists.
         const measuredUsageFor = async (sessionID: string): Promise<MeasuredUsage | null> => {
             const cached = sessionUsage.get(sessionID)
-            if (cached) return cached.usage
+            if (cached && measuredUsageIsFresh(cached.updatedAt)) {
+                return cached.usage
+            }
 
             try {
                 const messages = await ctx.session.context({ sessionID })
@@ -1225,13 +1232,15 @@ export default Plugin.define({
             //    into messages that no longer exist and must be dropped before
             //    this request is built. The compaction event carries no message
             //    id, so the id can only be learned from the transcript — read it
-            //    only when there is something new to learn (cold start, usage
-            //    cache empty, or a compaction event observed). `session.context()`
+            //    only when there is something new to learn (cold start, stale
+            //    usage cache, or a compaction event observed). `session.context()`
             //    serializes the whole transcript, so this must never run on every
             //    request.
+            const cachedUsage = sessionUsage.get(sessionId)
+            const usageStale = !cachedUsage || !measuredUsageIsFresh(cachedUsage.updatedAt)
             if (
                 state.lastCompactionMessageId === undefined ||
-                !sessionUsage.has(sessionId) ||
+                usageStale ||
                 sessionsAwaitingCompactionCheck.has(sessionId)
             ) {
                 let transcript: unknown[] = []
@@ -1246,10 +1255,25 @@ export default Plugin.define({
                 }
 
                 if (transcriptRead) {
+                    // The cached measurement describes an older prompt. Replace
+                    // it with the value already read here instead of paying for
+                    // a second transcript serialization below.
+                    if (usageStale) sessionUsage.delete(sessionId)
                     const compactionIndex = findLastCompactionIndex(transcript)
+                    const compactionMessage = transcript[compactionIndex] as
+                        | { id?: unknown; time?: { created?: unknown }; summary?: unknown }
+                        | undefined
+                    // Production compaction messages can lack an id. Without a
+                    // distinct identity, a second compaction compares equal and
+                    // never resets the throttle or the stale compression blocks.
                     const compactionMessageId =
                         compactionIndex >= 0
-                            ? String((transcript[compactionIndex] as { id?: unknown })?.id ?? "")
+                            ? String(
+                                compactionMessage?.id ??
+                                    compactionMessage?.time?.created ??
+                                    compactionMessage?.summary ??
+                                    "",
+                            )
                             : ""
                     if (compactionMessageId !== state.lastCompactionMessageId) {
                         resetOnCompaction(state, compactionMessageId)
@@ -1793,66 +1817,103 @@ export default Plugin.define({
         }
 
         const eventController = new AbortController()
-        void (async () => {
-            for await (const event of ctx.event.subscribe({ signal: eventController.signal })) {
-                if (event.type === "session.created") {
-                    const props = (event as any).properties || {}
-                    const sessionId = props.sessionID || ""
-                    const config = getConfig(sessionId)
-                    sessionConfigs.set(sessionId, config)
-                    // Seed only the fallback limit. The ref is deliberately left
-                    // unset so the first request re-resolves from its own
-                    // `event.model` — a session created while a non-default model
-                    // is active must not inherit the default model's window.
-                    sessionModelLimits.set(sessionId, initialModelLimit)
-                    sessionModelRefs.delete(sessionId)
-                    await getState(sessionId, config)
-                } else if ((event as { type: string }).type === "session.step.started") {
-                    const sessionID = (event as any).data?.sessionID
-                    if (typeof sessionID === "string") activeSteps.add(sessionID)
-                } else if (event.type === "session.step.ended") {
-                    // Real API billing for the step that just finished:
-                    // { sessionID, assistantMessageID, finish, cost, tokens }.
-                    // This is the "measured" side of the token accounting — it
-                    // arrives here instead of being re-read from
-                    // `session.context()` on every request (long transcripts
-                    // serialize to megabytes). Steps that produced nothing are
-                    // dropped by measuredUsageFromTokens, so they cannot
-                    // overwrite a good measurement.
-                    const usage = measuredUsageFromTokens(
-                        event.data.tokens,
-                        event.data.assistantMessageID,
-                    )
-                    if (usage) {
-                        recordUsage(sessionUsage, event.data.sessionID, usage)
-                    }
-                    activeSteps.delete(event.data.sessionID)
-                    // A tool-calls step is followed by another step in the same
-                    // task; only a terminal step is a safe compaction point.
-                    if (pendingTopicSwitches.has(event.data.sessionID) && event.data.finish === "stop") {
-                        await scheduleAutoCompact(event.data.sessionID, "topic-switch")
-                    }
-                } else if (event.type === "session.idle") {
-                    // session.idle fires only after the top-level task drains;
-                    // a step.ended alone is not a completion signal.
-                    const sessionID = (event as any).data?.sessionID ?? (event as any).properties?.sessionID
-                    if (typeof sessionID === "string" && sessionID.length > 0) {
-                        activeSteps.delete(sessionID)
-                        await scheduleAutoCompact(sessionID, "task-end")
-                    }
-                } else if (event.type === "session.deleted") {
-                    const sessionID = (event as any).data?.sessionID
-                    if (typeof sessionID === "string" && sessionID.length > 0) {
-                        activeSteps.delete(sessionID)
-                        pendingTopicSwitches.delete(sessionID)
-                        sessionTopics.delete(sessionID)
-                    }
-                } else if (event.type === "session.compaction.ended") {
-                    invalidateAfterCompaction(event.data.sessionID)
-                } else if ((event as { type: string }).type === "session.compacted") {
-                    const data = (event as { data?: { sessionID?: string } }).data
-                    invalidateAfterCompaction(data?.sessionID)
+        const eventPayload = (event: any): Record<string, any> => ({
+            ...(event.properties && typeof event.properties === "object" ? event.properties : {}),
+            ...(event.data && typeof event.data === "object" ? event.data : {}),
+        })
+        const handleHostEvent = async (event: any): Promise<void> => {
+            const data = eventPayload(event)
+            if (event.type === "session.created") {
+                const sessionId = data.sessionID ?? ""
+                const config = getConfig(sessionId)
+                sessionConfigs.set(sessionId, config)
+                // Seed only the fallback limit. The ref is deliberately left
+                // unset so the first request re-resolves from its own
+                // `event.model` — a session created while a non-default model
+                // is active must not inherit the default model's window.
+                sessionModelLimits.set(sessionId, initialModelLimit)
+                sessionModelRefs.delete(sessionId)
+                await getState(sessionId, config)
+            } else if (event.type === "session.step.ended") {
+                // Real API billing for the step that just finished:
+                // { sessionID, assistantMessageID, finish, cost, tokens }.
+                // This is the "measured" side of the token accounting — it
+                // arrives here instead of being re-read from
+                // `session.context()` on every request (long transcripts
+                // serialize to megabytes). Steps that produced nothing are
+                // dropped by measuredUsageFromTokens, so they cannot
+                // overwrite a good measurement.
+                const usage = measuredUsageFromTokens(data.tokens, data.assistantMessageID)
+                if (usage) {
+                    recordUsage(sessionUsage, data.sessionID, usage)
                 }
+            } else if (event.type === "session.compaction.ended") {
+                invalidateAfterCompaction(data.sessionID)
+            } else if (event.type === "session.compacted") {
+                invalidateAfterCompaction(data.sessionID)
+            }
+        }
+        const nextHostEvent = async (
+            iterator: AsyncIterator<any>,
+        ): Promise<IteratorResult<any> | null> => {
+            if (eventController.signal.aborted) return null
+            let onAbort!: () => void
+            const aborted = new Promise<null>((resolve) => {
+                onAbort = () => resolve(null)
+                eventController.signal.addEventListener("abort", onAbort, { once: true })
+            })
+            try {
+                return await Promise.race([iterator.next(), aborted])
+            } finally {
+                eventController.signal.removeEventListener("abort", onAbort)
+            }
+        }
+        void (async () => {
+            // The host closes the event iterator on reconnect and on RPC errors.
+            // A single `for await` would silently stop receiving step/compaction
+            // events for the rest of the session, leaving measured usage stale
+            // and auto-compress unable to trigger. Resubscribe until teardown,
+            // but race each `next()` against abort so a stalled iterator cannot
+            // outlive the plugin.
+            while (!eventController.signal.aborted) {
+                const stream = ctx.event.subscribe({ signal: eventController.signal }) as AsyncIterable<any>
+                const iterator = stream[Symbol.asyncIterator]()
+                try {
+                    while (!eventController.signal.aborted) {
+                        const next = await nextHostEvent(iterator)
+                        if (next === null || next.done) break
+                        try {
+                            await handleHostEvent(next.value)
+                        } catch (err) {
+                            console.warn("[slim] host event skipped:", err)
+                        }
+                    }
+                } catch (err) {
+                    if (!eventController.signal.aborted) {
+                        console.warn("[slim] event subscription ended, resubscribing:", err)
+                    }
+                } finally {
+                    try {
+                        await iterator.return?.()
+                    } catch (err) {
+                        if (!eventController.signal.aborted) {
+                            console.warn("[slim] failed to close event subscription:", err)
+                        }
+                    }
+                }
+                if (eventController.signal.aborted) break
+                await new Promise<void>((resolve) => {
+                    const onAbort = () => {
+                        clearTimeout(timer)
+                        resolve()
+                    }
+                    const timer = setTimeout(() => {
+                        eventController.signal.removeEventListener("abort", onAbort)
+                        resolve()
+                    }, 250)
+                    timer.unref?.()
+                    eventController.signal.addEventListener("abort", onAbort, { once: true })
+                })
             }
         })()
 

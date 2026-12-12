@@ -211,8 +211,7 @@ describe("configurePluginOptions", () => {
 
     beforeEach(async () => {
         previousXdg = process.env.XDG_CONFIG_HOME
-        dir = await mkdtemp(join(tmpdir(), "slim-options-isolated-"))
-        await mkdir(join(dir, "opencode"), { recursive: true })
+        dir = await mkdtemp(join(tmpdir(), "slim-options-"))
         process.env.XDG_CONFIG_HOME = dir
         resetPluginOptions()
     })
