@@ -44,6 +44,7 @@ import {
     stableMessageKey,
     findAmbiguousKeys,
 } from "./lib/strategies"
+import { isUnrelatedTopic } from "./lib/topic"
 import { getSystemPrompt, getCompressToolDescription } from "./lib/prompts"
 import { buildPrunePlan, applyPrunePlan, type PruneStats } from "./lib/prune"
 import { buildPanelData, renderPanel } from "./lib/tui"
@@ -76,6 +77,12 @@ const sessionUsage: UsageCache = new Map()
 // compaction's message id (the compaction event itself carries no id). Kept as
 // a set so the transcript is not serialized on every request.
 const sessionsAwaitingCompactionCheck = new Set<string>()
+// Last user topic and switches waiting for a quiet step boundary. The gate is
+// only called when the user's text actually changes, so ordinary tool loops do
+// not pay for an embedding + rerank round trip.
+const sessionTopics = new Map<string, string>()
+const pendingTopicSwitches = new Set<string>()
+const activeSteps = new Set<string>()
 // Tool-output pruning stats from the LAST outgoing request, per session. Pruning
 // is rebuilt and re-applied on every request, so this is a per-request figure —
 // never a cumulative saving. Overwritten each request (including with zeros when
@@ -1475,6 +1482,26 @@ export default Plugin.define({
             //    default, model overrides supported via modelMax/MinLimits).
             //    Extract provider/model from the last user message for per-model limits.
             const lastUser = findLastUserMessage(event.messages)
+            const userText = !lastUser
+                ? ""
+                : Array.isArray((lastUser as any).parts)
+                    ? getMessageText(lastUser).trim()
+                    : typeof (lastUser as any).text === "string"
+                        ? (lastUser as any).text.trim()
+                        : ""
+            if (userText.length > 0) {
+                const knownTopic = sessionTopics.get(sessionId)
+                if (userText !== knownTopic) {
+                    if (
+                        knownTopic !== undefined &&
+                        !pendingTopicSwitches.has(sessionId) &&
+                        await isUnrelatedTopic(knownTopic, userText)
+                    ) {
+                        pendingTopicSwitches.add(sessionId)
+                    }
+                    sessionTopics.set(sessionId, userText)
+                }
+            }
             const providerId =
                 lastUser?.model?.providerID ??
                 state._lastProviderId ??
@@ -1645,8 +1672,46 @@ export default Plugin.define({
                 }
             }
 
+            // The outline above is cheap; preserve values behind config flags
+            // with the same shared summary path used by in-context compression.
+            const summaryMessages = messages.map((msg: any, i: number) => {
+                const parts = Array.isArray(msg?.parts)
+                    ? msg.parts
+                    : Array.isArray(msg?.content)
+                        ? msg.content
+                        : typeof msg?.text === "string" && msg.text.length > 0
+                            ? [{ type: "text", text: msg.text }]
+                            : msg?.type === "compaction" && typeof msg.summary === "string"
+                                ? [{ type: "text", text: `[Previous summary]: ${msg.summary.slice(0, 500)}` }]
+                                : []
+                return {
+                    info: {
+                        id: msg?.id ?? msg?.info?.id ?? `compaction-${i}`,
+                        role: msg?.role ?? msg?.info?.role ?? "user",
+                        sessionID: sessionId,
+                        time: { created: msg?.time?.created ?? Date.now() },
+                    } as any,
+                    parts: parts as any,
+                }
+            })
+            const configAwareSummary = await buildCompressionSummary(
+                summaryMessages,
+                "post-task auto-compact",
+                config.compress.protectedTools,
+                config.compress.protectUserMessages,
+            )
+            const preservedSections = configAwareSummary
+                .split(/(?=^### )/m)
+                .filter((section: string) =>
+                    section.startsWith("### Protected Tool Outputs") ||
+                    section.startsWith("### User Messages (preserved verbatim)"))
+                .map((section: string) => section.trimEnd())
+            if (preservedSections.length > 0) {
+                lines.push("", ...preservedSections)
+            }
+
             const summary = lines.join("\n")
-            const inputTokens = await countTokens(messages.map((m: any) => m.text ?? "").join("\n"))
+            const inputTokens = estimatePromptTokens(messages)
             const outputTokens = await countTokens(summary)
 
             if (outputTokens > 0 && inputTokens > 0) {
@@ -1689,6 +1754,68 @@ export default Plugin.define({
             sessionUsage.delete(sessionId)
             sessionsAwaitingCompactionCheck.add(sessionId)
         }
+
+        const scheduleAutoCompact = async (
+            sessionID: string,
+            reason: "task-end" | "topic-switch",
+        ): Promise<void> => {
+            // A switch detected mid-request waits at this boundary; never
+            // compact while a step still owns the session transcript.
+            if (activeSteps.has(sessionID)) return
+
+            const config = getConfig(sessionID)
+            if (!config.enabled || !config.compress.enabled) return
+            if (config.compress.permission === "deny") return
+
+            const state = await getState(sessionID, config)
+            if (state.manualMode) return
+
+            const now = Date.now()
+            if (now - ((state as any).lastAutoCompressTime ?? 0) < AUTO_COMPACT_THROTTLE_MS) return
+
+            const measured = sessionUsage.get(sessionID)?.usage ?? null
+            const tokens = resolveTriggerTokens(
+                measured,
+                state.currentTokenCount ?? 0,
+                config.usage,
+            ).tokens
+            const limits = resolveCompressLimits(
+                config,
+                state,
+                state._lastProviderId,
+                state._lastModelId,
+            )
+            if (limits.min > 0 && tokens < limits.min) return
+
+            const compact = (ctx.session as any)?.compact
+            if (typeof compact !== "function") {
+                if (config.debug) {
+                    console.warn("[slim] host has no session.compact API; auto-compact skipped")
+                }
+                return
+            }
+
+            // Persist before calling the host: compaction invalidates our
+            // cached state, and a stale write after it would undo this.
+            const previousCompressTime = (state as any).lastAutoCompressTime
+            ;(state as any).lastAutoCompressTime = now
+            await persistState(state, config)
+            try {
+                await compact.call(ctx.session, { sessionID })
+                pendingTopicSwitches.delete(sessionID)
+                if (config.debug) {
+                    console.log(`[slim] ${reason} auto-compact scheduled for ${sessionID} (${tokens} tokens)`)
+                }
+            } catch (err) {
+                // A failed call must not arm the throttle or drop a queued switch.
+                ;(state as any).lastAutoCompressTime = previousCompressTime
+                await persistState(state, config)
+                if (config.debug) {
+                    console.warn("[slim] auto-compact failed:", err)
+                }
+            }
+        }
+
         const eventController = new AbortController()
         const eventPayload = (event: any): Record<string, any> => ({
             ...(event.properties && typeof event.properties === "object" ? event.properties : {}),
@@ -1816,6 +1943,9 @@ export default Plugin.define({
             for (const [sessionId, state] of sessionStates.entries()) {
                 const config = getConfig(sessionId)
                 await persistState(state, config)
+                activeSteps.delete(sessionId)
+                pendingTopicSwitches.delete(sessionId)
+                sessionTopics.delete(sessionId)
             }
         }
     },
