@@ -4,9 +4,9 @@
  * The context hook's `autoCompress` only changes the outgoing request; a task
  * that ends with a large transcript stays large. These tests drive the real
  * host event stream: a finished top-level session schedules the host's own
- * `session.compact`, and so does an unrelated task switch — but only once no
- * step is in flight, and under the same config, permission, throttle and
- * preservation rules as the rest of the plugin.
+ * `session.compact`, and so does a task switch detected by local word overlap
+ * — but only once no step is in flight, and under the same config, permission,
+ * throttle and preservation rules as the rest of the plugin.
  */
 
 import { describe, it, beforeEach, afterEach } from "node:test"
@@ -89,8 +89,6 @@ const userMessage = (text: string) => ({
 describe("post-task auto-compact", () => {
     let dir: string
     let previousXdg: string | undefined
-    let previousFetch: typeof globalThis.fetch
-    let previousApiKey: string | undefined
     let host: ReturnType<typeof makeHost>
     let cleanup: (() => Promise<void>) | undefined
     let sessionNumber = 0
@@ -131,16 +129,8 @@ describe("post-task auto-compact", () => {
         host.push({ type: "session.idle", data: { sessionID } })
     }
 
-    const runContextHooks = async (sessionID: string, messages: any[]) => {
-        const event = { sessionID, model: { providerID: "p", modelID: "m" }, messages, system: [] }
-        for (const hook of host.contextHooks) await hook(event)
-    }
-
     beforeEach(async () => {
         previousXdg = process.env.XDG_CONFIG_HOME
-        previousFetch = globalThis.fetch
-        previousApiKey = process.env.EVREN_LLM_API_KEY
-        process.env.EVREN_LLM_API_KEY = "test-key"
         dir = await mkdtemp(join(tmpdir(), "slim-idle-"))
         await mkdir(join(dir, "opencode"), { recursive: true })
         process.env.XDG_CONFIG_HOME = dir
@@ -150,9 +140,6 @@ describe("post-task auto-compact", () => {
     afterEach(async () => {
         if (cleanup) await cleanup()
         cleanup = undefined
-        globalThis.fetch = previousFetch
-        if (previousApiKey === undefined) delete process.env.EVREN_LLM_API_KEY
-        else process.env.EVREN_LLM_API_KEY = previousApiKey
         if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME
         else process.env.XDG_CONFIG_HOME = previousXdg
         await rm(dir, { recursive: true, force: true })
@@ -258,8 +245,6 @@ describe("post-task auto-compact", () => {
 describe("task-switch auto-compact", () => {
     let dir: string
     let previousXdg: string | undefined
-    let previousFetch: typeof globalThis.fetch
-    let previousApiKey: string | undefined
     let host: ReturnType<typeof makeHost>
     let cleanup: (() => Promise<void>) | undefined
     let sessionNumber = 0
@@ -292,37 +277,8 @@ describe("task-switch auto-compact", () => {
         for (const hook of host.contextHooks) await hook(event)
     }
 
-    const stubTopicGate = (unrelated: boolean) => {
-        globalThis.fetch = (async (input: any, init?: any) => {
-            const url = String(input)
-            const body = JSON.parse(String(init?.body ?? "{}"))
-            if (url.includes("/embeddings")) {
-                const vectors = unrelated
-                    ? [[1, 0], [0, 1]]
-                    : [[1, 0], [0.95, 0.05]]
-                const inputs = Array.isArray(body.input) ? body.input : [body.input]
-                return new Response(
-                    JSON.stringify({ data: inputs.map((_: unknown, i: number) => ({ embedding: vectors[i] })) }),
-                    { status: 200, headers: { "content-type": "application/json" } },
-                )
-            }
-            if (url.includes("/rerank")) {
-                return new Response(
-                    JSON.stringify({
-                        results: [{ index: 0, relevance_score: unrelated ? 0.0002 : 0.9 }],
-                    }),
-                    { status: 200, headers: { "content-type": "application/json" } },
-                )
-            }
-            throw new Error(`unexpected fetch: ${url}`)
-        }) as typeof globalThis.fetch
-    }
-
     beforeEach(async () => {
         previousXdg = process.env.XDG_CONFIG_HOME
-        previousFetch = globalThis.fetch
-        previousApiKey = process.env.EVREN_LLM_API_KEY
-        process.env.EVREN_LLM_API_KEY = "test-key"
         dir = await mkdtemp(join(tmpdir(), "slim-switch-"))
         await mkdir(join(dir, "opencode"), { recursive: true })
         process.env.XDG_CONFIG_HOME = dir
@@ -332,9 +288,6 @@ describe("task-switch auto-compact", () => {
     afterEach(async () => {
         if (cleanup) await cleanup()
         cleanup = undefined
-        globalThis.fetch = previousFetch
-        if (previousApiKey === undefined) delete process.env.EVREN_LLM_API_KEY
-        else process.env.EVREN_LLM_API_KEY = previousApiKey
         if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME
         else process.env.XDG_CONFIG_HOME = previousXdg
         await rm(dir, { recursive: true, force: true })
@@ -345,7 +298,6 @@ describe("task-switch auto-compact", () => {
         const sessionID = newSession()
         await writeConfig()
         await setup()
-        stubTopicGate(true)
 
         await runContextHooks(sessionID, [userMessage("Fix the failing auth middleware test")])
         await runContextHooks(sessionID, [
@@ -374,7 +326,6 @@ describe("task-switch auto-compact", () => {
         const sessionID = newSession()
         await writeConfig()
         await setup()
-        stubTopicGate(false)
 
         await runContextHooks(sessionID, [userMessage("Fix the failing auth middleware test")])
         await runContextHooks(sessionID, [
@@ -397,9 +348,8 @@ describe("task-switch auto-compact", () => {
         assert.strictEqual(host.compactCalls.length, 0)
     })
 
-    it("uses the local fallback when no API key is configured", async () => {
+    it("compacts when word overlap shows a new task", async () => {
         const sessionID = newSession()
-        delete process.env.EVREN_LLM_API_KEY
         await writeConfig()
         await setup()
 
@@ -422,9 +372,8 @@ describe("task-switch auto-compact", () => {
         assert.deepStrictEqual(host.compactCalls, [{ sessionID }])
     })
 
-    it("does not flag a continued topic through the local fallback", async () => {
+    it("does not flag a continued topic", async () => {
         const sessionID = newSession()
-        delete process.env.EVREN_LLM_API_KEY
         await writeConfig()
         await setup()
 
@@ -445,32 +394,5 @@ describe("task-switch auto-compact", () => {
 
         await new Promise((resolve) => setTimeout(resolve, 40))
         assert.strictEqual(host.compactCalls.length, 0)
-    })
-
-    it("falls back when the gateway request fails", async () => {
-        const sessionID = newSession()
-        await writeConfig()
-        await setup()
-        globalThis.fetch = (async () => {
-            throw new Error("gateway offline")
-        }) as typeof globalThis.fetch
-
-        await runContextHooks(sessionID, [userMessage("Fix the failing auth middleware test")])
-        await runContextHooks(sessionID, [
-            userMessage("Fix the failing auth middleware test"),
-            { role: "assistant", parts: [{ type: "text", text: "Still debugging" }] },
-            userMessage("Plan a beach vacation in Japan"),
-        ])
-        host.push({
-            type: "session.step.ended",
-            data: {
-                sessionID,
-                assistantMessageID: "a1",
-                tokens: { input: 5000, output: 200 },
-            },
-        })
-
-        await waitFor(() => host.compactCalls.length === 1)
-        assert.deepStrictEqual(host.compactCalls, [{ sessionID }])
     })
 })
